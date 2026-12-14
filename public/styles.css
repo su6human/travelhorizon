@@ -397,7 +397,7 @@ main:focus { outline: none; }
 .nav-toggle[aria-expanded='true'] .nav-toggle__icon::before { transform: rotate(45deg); }
 .nav-toggle[aria-expanded='true'] .nav-toggle__icon::after { transform: rotate(-45deg); }
 
-@media (max-width: 1100px) {
+@media (max-width: 1240px) {
   .nav-toggle { display: inline-flex; }
   .lang-switch { margin-left: auto; }
 
@@ -1417,4 +1417,25 @@ img.is-broken { color: transparent; font-size: 0; }
   .hero__shade { display: none; }
   .hero { min-height: 0; color: var(--ink); background: none; }
   body { background: #fff; }
+}
+
+/* ------------------------------------------------------------------ */
+/* Site user accounts: register, sign in, account                      */
+/* ------------------------------------------------------------------ */
+.auth-page .field { margin-bottom: 1.1rem; }
+.auth-page .field__hint { margin: -0.6rem 0 1.25rem; }
+.auth-switch { margin: 0; color: var(--ink-soft); }
+.account-details { margin: 2rem 0; display: grid; gap: 1rem; }
+.account-details div { padding-bottom: 0.9rem; border-bottom: 1px solid var(--line); }
+.account-details dt { font-size: 0.8125rem; color: var(--ink-soft); text-transform: uppercase; letter-spacing: 0.06em; }
+.account-details dd { margin: 0.25rem 0 0; font-weight: 600; word-break: break-word; }
+.account-actions { display: grid; gap: 0.75rem; margin-top: 1.5rem; }
+.auth-page [data-field="password"]:has(input[aria-invalid="true"]) + .field__hint { display: none; }
+
+/* One more menu item ("Sign in"): keep labels on one line on mid-size screens. */
+.site-nav__list a, .site-nav__cta { white-space: nowrap; }
+@media (min-width: 1241px) and (max-width: 1400px) {
+  .site-nav { gap: 1.1rem; }
+  .site-nav__list { gap: 1rem; }
+  .site-nav__list a { font-size: 0.875rem; }
 }

@@ -15,6 +15,10 @@ services:
         value: "20"
       - key: CONTENT_FILE
         value: /var/data/content.json
+      - key: USERS_FILE
+        value: /var/data/users.json
+      - key: SESSION_SECRET
+        generateValue: true
       - key: ADMIN_USERNAME
         sync: false
       - key: ADMIN_PASSWORD

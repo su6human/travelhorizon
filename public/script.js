@@ -279,7 +279,7 @@
         toggle.focus();
       }
     });
-    var wide = window.matchMedia('(min-width: 1101px)');
+    var wide = window.matchMedia('(min-width: 1241px)');
     var onWide = function () { if (wide.matches) setOpen(false); };
     if (wide.addEventListener) wide.addEventListener('change', onWide); else if (wide.addListener) wide.addListener(onWide);
   }
@@ -596,6 +596,177 @@
   }
 
   // -------------------------------------------------------------------------
+  // Site user accounts: register, sign in, account page
+  // -------------------------------------------------------------------------
+
+  var AUTH_EMAIL_RE = /^[^\s@<>()[\]\\,;:"]{1,64}@[^\s@<>()[\]\\,;:"_]+\.[^\s@<>()[\]\\,;:"_]{2,}$/;
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      credentials: 'same-origin',
+      body: body === undefined ? undefined : JSON.stringify(body)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) { return { res: res, body: data || {} }; });
+    });
+  }
+
+  function setFieldError(form, name, key) {
+    var wrap = $('[data-field="' + name + '"]', form);
+    if (!wrap) return;
+    var input = $('input', wrap);
+    var error = $('.field__error', wrap);
+    if (key) {
+      if (input) input.setAttribute('aria-invalid', 'true');
+      if (error) {
+        error.setAttribute('data-i18n', key);
+        error.textContent = t(key);
+        error.hidden = false;
+      }
+    } else {
+      if (input) input.removeAttribute('aria-invalid');
+      if (error) error.hidden = true;
+    }
+  }
+
+  function updateAccountLinks(user) {
+    all('[data-account-link]').forEach(function (link) {
+      link.setAttribute('href', user ? '/account.html' : '/login.html');
+      link.setAttribute('data-i18n', user ? 'nav.accountSignedIn' : 'nav.account');
+      link.textContent = t(user ? 'nav.accountSignedIn' : 'nav.account');
+    });
+  }
+
+  function prefillEnquiry(user) {
+    var form = document.getElementById('enquiry-form');
+    if (!form || !user) return;
+    if (form.elements.name && !form.elements.name.value) form.elements.name.value = user.name;
+    if (form.elements.email && !form.elements.email.value) form.elements.email.value = user.email;
+  }
+
+  function fillAccount(user) {
+    var box = $('[data-account]');
+    if (!box || !user) return;
+    $('[data-account-name]', box).textContent = user.name;
+    $('[data-account-email]', box).textContent = user.email;
+    var since = $('[data-account-since]', box);
+    var render = function () {
+      try {
+        since.textContent = new Date(user.createdAt).toLocaleDateString(locale(), { year: 'numeric', month: 'long', day: 'numeric' });
+      } catch (e) {
+        since.textContent = String(user.createdAt).slice(0, 10);
+      }
+    };
+    render();
+    state.hooks.push(render);
+  }
+
+  function initAccount() {
+    if (document.body.classList.contains('admin-body')) return;
+    fetch('/api/auth/me', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        var user = data && data.authenticated ? data.user : null;
+        updateAccountLinks(user);
+        prefillEnquiry(user);
+        fillAccount(user);
+        if (!user && $('[data-account]')) window.location.replace('/login.html');
+      })
+      .catch(function () { /* the site works without an account */ });
+
+    var logout = $('[data-logout]');
+    if (logout) {
+      logout.addEventListener('click', function () {
+        logout.disabled = true;
+        postJson('/api/auth/logout')
+          .then(function () { window.location.replace('/'); })
+          .catch(function () {
+            logout.disabled = false;
+            setStatus($('[data-auth-status]'), 'error', 'auth.error.network');
+          });
+      });
+    }
+  }
+
+  function initAuthForms() {
+    all('[data-auth-form]').forEach(function (form) {
+      var mode = form.getAttribute('data-auth-form');
+      var status = $('[data-auth-status]', form);
+      var submit = $('[data-submit]', form);
+      var label = $('[data-i18n]', submit);
+      var idleKey = mode === 'register' ? 'auth.register.submit' : 'auth.login.submit';
+      var busyKey = mode === 'register' ? 'auth.register.submitting' : 'auth.login.submitting';
+
+      function validate() {
+        var errors = {};
+        var email = form.elements.email.value.trim();
+        if (!AUTH_EMAIL_RE.test(email) || email.length > 254) errors.email = 'auth.error.email';
+        var password = form.elements.password.value;
+        if (mode === 'register') {
+          var name = form.elements.name.value.trim();
+          if (name.length < 2 || name.length > 100) errors.name = 'auth.error.name';
+          if (password.length < 8 || password.length > 128 || !/[A-Za-zА-Яа-яЁё]/.test(password) || !/\d/.test(password)) {
+            errors.password = 'auth.error.password';
+          }
+        } else if (!password) {
+          errors.password = 'auth.error.passwordEmpty';
+        }
+        ['name', 'email', 'password'].forEach(function (field) { setFieldError(form, field, errors[field] || null); });
+        return Object.keys(errors);
+      }
+
+      function setBusy(busy) {
+        submit.disabled = busy;
+        submit.setAttribute('aria-busy', String(busy));
+        label.setAttribute('data-i18n', busy ? busyKey : idleKey);
+        label.textContent = t(busy ? busyKey : idleKey);
+      }
+
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var invalid = validate();
+        if (invalid.length) {
+          setStatus(status, 'error', 'auth.error.summary');
+          form.elements[invalid[0]].focus();
+          return;
+        }
+        clearStatus(status);
+        var payload = { email: form.elements.email.value.trim(), password: form.elements.password.value };
+        if (mode === 'register') payload.name = form.elements.name.value.trim();
+        setBusy(true);
+        postJson(mode === 'register' ? '/api/auth/register' : '/api/auth/login', payload)
+          .then(function (result) {
+            var res = result.res;
+            var body = result.body;
+            if (res.ok && body.authenticated) {
+              window.location.replace('/account.html');
+              return;
+            }
+            if (res.status === 400 && body.fields) {
+              var map = { name: 'auth.error.name', email: 'auth.error.email', password: 'auth.error.password' };
+              Object.keys(body.fields).forEach(function (field) { setFieldError(form, field, map[field] || null); });
+              setStatus(status, 'error', 'auth.error.summary');
+            } else if (res.status === 409) {
+              setFieldError(form, 'email', null);
+              setStatus(status, 'error', 'auth.error.taken');
+            } else if (res.status === 401) {
+              setStatus(status, 'error', 'auth.error.invalid');
+              form.elements.password.value = '';
+              form.elements.password.focus();
+            } else if (res.status === 429) {
+              setStatus(status, 'error', 'auth.error.rate', { minutes: Math.max(1, Math.ceil((body.retryAfter || 60) / 60)) });
+            } else {
+              setStatus(status, 'error', 'auth.error.server');
+            }
+          })
+          .catch(function () { setStatus(status, 'error', 'auth.error.network'); })
+          .then(function () { setBusy(false); });
+      });
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Admin: sign in
   // -------------------------------------------------------------------------
 
@@ -655,7 +826,7 @@
   // Admin: Site Editor
   // -------------------------------------------------------------------------
 
-  var GROUP_ORDER = ['page', 'nav', 'home', 'tours', 'tour', 'place', 'units', 'exp', 'about', 'partners', 'contacts', 'form', 'interest', 'estimate', 'photo', 'footer', 'notFound'];
+  var GROUP_ORDER = ['page', 'nav', 'home', 'tours', 'tour', 'place', 'units', 'exp', 'about', 'partners', 'contacts', 'form', 'interest', 'estimate', 'photo', 'footer', 'auth', 'notFound'];
 
   function initEditor() {
     var fieldsEl = $('[data-editor-fields]');
@@ -1076,6 +1247,8 @@
     initTours();
     initContact();
     initLogin();
+    initAuthForms();
+    initAccount();
     initEditor();
     initReveal();
     applyTranslations();

@@ -14,6 +14,13 @@ const crypto = require('node:crypto');
 
 const DATA = require('./public/data.js');
 const I18N = require('./public/i18n.js');
+const OPENAPI = require('./lib/openapi.js');
+const {
+  validateRegistration,
+  publicUser,
+  createUserStore,
+  createTokenSigner
+} = require('./lib/users.js');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -23,10 +30,21 @@ const INTERESTS = DATA.interests;
 const EDITABLE_KEYS = new Set(Object.keys(I18N.en).filter((key) => !key.startsWith('admin.')));
 const IMAGE_WIDTHS = [500, 960, 1280, 1920];
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Swagger UI files served from node_modules/swagger-ui-dist (only these names are reachable).
+const SWAGGER_ASSETS = new Set(['swagger-ui.css', 'swagger-ui-bundle.js', 'swagger-ui-standalone-preset.js', 'favicon-32x32.png', 'favicon-16x16.png']);
+let SWAGGER_DIR = null;
+try {
+  SWAGGER_DIR = path.dirname(require.resolve('swagger-ui-dist/package.json'));
+} catch {
+  SWAGGER_DIR = null;
+}
 
 const LIMITS = {
   contactBody: 16 * 1024,
   loginBody: 4 * 1024,
+  authBody: 4 * 1024,
   contentBody: 1024 * 1024,
   valueLength: 5000,
   name: 100,
@@ -70,6 +88,12 @@ function loadConfig(env = process.env) {
     telegramLang: env.TELEGRAM_MESSAGE_LANG === 'en' ? 'en' : 'ru',
     telegramTimeoutMs: Number.parseInt(env.TELEGRAM_TIMEOUT_MS, 10) || 10000,
     contentFile: env.CONTENT_FILE ? path.resolve(env.CONTENT_FILE) : path.join(ROOT, 'data', 'content.json'),
+    // Registered users are kept next to content.json (on the Render disk) unless USERS_FILE is set.
+    usersFile: env.USERS_FILE ? path.resolve(env.USERS_FILE) : null,
+    sessionSecret: env.SESSION_SECRET || '',
+    userSessionTtlMs: USER_SESSION_TTL_MS,
+    registerMax: Number.parseInt(env.REGISTER_RATE_LIMIT, 10) || 10,
+    userLoginMaxFailures: Number.parseInt(env.USER_LOGIN_MAX_FAILURES, 10) || 10,
     trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY !== 'false' : true,
     sessionTtlMs: SESSION_TTL_MS,
     loginMaxFailures: Number.parseInt(env.LOGIN_MAX_FAILURES, 10) || 5,
@@ -513,6 +537,59 @@ function securityHeaders(config) {
   return headers;
 }
 
+// Swagger UI sets a few inline styles, so its page gets a slightly wider style-src. Scripts stay 'self' only.
+const DOCS_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'"
+].join('; ');
+
+const DOCS_HTML = `<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TravelHorizon API — Swagger</title>
+<meta name="robots" content="noindex">
+<link rel="icon" type="image/png" href="/api/docs/favicon-32x32.png" sizes="32x32">
+<link rel="stylesheet" href="/api/docs/swagger-ui.css">
+<link rel="stylesheet" href="/api/docs/docs.css">
+</head>
+<body>
+<div id="swagger-ui"></div>
+<script src="/api/docs/swagger-ui-bundle.js"></script>
+<script src="/api/docs/swagger-ui-standalone-preset.js"></script>
+<script src="/api/docs/init.js"></script>
+</body>
+</html>
+`;
+
+const DOCS_INIT_JS = `window.addEventListener('load', function () {
+  window.ui = SwaggerUIBundle({
+    url: '/api/openapi.json',
+    dom_id: '#swagger-ui',
+    deepLinking: true,
+    presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+    layout: 'StandaloneLayout',
+    docExpansion: 'list',
+    filter: true,
+    tryItOutEnabled: true,
+    displayRequestDuration: true,
+    persistAuthorization: true,
+    withCredentials: true,
+    requestInterceptor: function (req) { req.credentials = 'same-origin'; return req; }
+  });
+});
+`;
+
+const DOCS_CSS = '.swagger-ui .topbar { display: none; } body { margin: 0; background: #fafafa; }\n';
+
 function sendJson(res, status, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -596,13 +673,45 @@ function createApp(overrides = {}) {
   const sessions = new Map();
   const loginLimiter = createRateLimiter({ windowMs: config.loginWindowMs, max: config.loginMaxFailures });
   const contactLimiter = createRateLimiter({ windowMs: config.contactWindowMs, max: config.contactMax });
+  const registerLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: config.registerMax });
+  const userLoginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: config.userLoginMaxFailures });
+  const usersFile = config.usersFile || path.join(path.dirname(config.contentFile), 'users.json');
+  const users = createUserStore(usersFile, logger);
+  const signer = createTokenSigner(config.sessionSecret);
+  if (!config.sessionSecret && config.production) {
+    logger.warn('[config] SESSION_SECRET is not set. Users will be signed out after every restart.');
+  }
   const cookieName = config.production ? '__Host-th_admin' : 'th_admin';
+  const userCookieName = config.production ? '__Host-th_user' : 'th_user';
   const baseHeaders = securityHeaders(config);
 
   function sessionCookie(token, maxAgeSeconds) {
     const parts = [`${cookieName}=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Strict', `Max-Age=${maxAgeSeconds}`];
     if (config.production) parts.push('Secure');
     return parts.join('; ');
+  }
+
+  function userCookie(token, maxAgeSeconds) {
+    const parts = [`${userCookieName}=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSeconds}`];
+    if (config.production) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  function getUser(req) {
+    const token = parseCookies(req.headers.cookie)[userCookieName];
+    const data = signer.verify(token);
+    if (!data) return null;
+    const user = users.findById(data.userId);
+    return user ? { user, expiresAt: data.expiresAt } : null;
+  }
+
+  function signIn(res, status, user) {
+    const { token, expiresAt } = signer.issue(user.id, config.userSessionTtlMs);
+    sendJson(res, status, {
+      authenticated: true,
+      user: publicUser(user),
+      expiresAt: new Date(expiresAt).toISOString()
+    }, { 'Set-Cookie': userCookie(token, Math.floor(config.userSessionTtlMs / 1000)) });
   }
 
   function getSession(req) {
@@ -734,6 +843,104 @@ function createApp(overrides = {}) {
     sendJson(res, 200, { signedOut: true }, { 'Set-Cookie': sessionCookie('', 0) });
   }
 
+  // --- Site users ---------------------------------------------------------
+
+  async function handleRegister(req, res) {
+    if (!isSameOrigin(req)) throw new HttpError(403, 'forbidden_origin');
+    const ip = clientIp(req, config);
+    const limit = registerLimiter.consume(ip);
+    if (!limit.allowed) throw new HttpError(429, 'rate_limited', { retryAfter: limit.retryAfter });
+
+    const body = await readJson(req, LIMITS.authBody);
+    const result = validateRegistration(body);
+    if (result.fields) throw new HttpError(400, 'validation', { fields: result.fields });
+    const user = await users.create(result.value);
+    if (!user) throw new HttpError(409, 'email_taken');
+    logger.info(`[users] New account registered (${users.count()} in total)`);
+    signIn(res, 201, user);
+  }
+
+  async function handleUserLogin(req, res) {
+    if (!isSameOrigin(req)) throw new HttpError(403, 'forbidden_origin');
+    const ip = clientIp(req, config);
+    const state = userLoginLimiter.blocked(ip);
+    if (state.blocked) throw new HttpError(429, 'rate_limited', { retryAfter: state.retryAfter });
+
+    const body = await readJson(req, LIMITS.authBody);
+    const email = isPlainObject(body) && typeof body.email === 'string' ? body.email : '';
+    const password = isPlainObject(body) && typeof body.password === 'string' ? body.password : '';
+    const user = users.authenticate(email, password);
+    if (!user) {
+      const after = userLoginLimiter.consume(ip);
+      if (!after.allowed) throw new HttpError(429, 'rate_limited', { retryAfter: after.retryAfter });
+      throw new HttpError(401, 'invalid_credentials');
+    }
+    userLoginLimiter.reset(ip);
+    signIn(res, 200, user);
+  }
+
+  function handleMe(req, res) {
+    const current = getUser(req);
+    if (!current) {
+      sendJson(res, 401, { authenticated: false });
+      return;
+    }
+    sendJson(res, 200, {
+      authenticated: true,
+      user: publicUser(current.user),
+      expiresAt: new Date(current.expiresAt).toISOString()
+    });
+  }
+
+  function handleUserLogout(req, res) {
+    if (!isSameOrigin(req)) throw new HttpError(403, 'forbidden_origin');
+    sendJson(res, 200, { signedOut: true }, { 'Set-Cookie': userCookie('', 0) });
+  }
+
+  // --- API documentation (Swagger UI) ---------------------------------------
+
+  function sendText(res, status, type, text, extraHeaders = {}) {
+    res.writeHead(status, {
+      'Content-Type': type,
+      'Content-Length': Buffer.byteLength(text),
+      'Cache-Control': 'no-cache',
+      ...extraHeaders
+    });
+    res.end(text);
+  }
+
+  async function handleDocs(req, res, url) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method_not_allowed');
+    const pathname = url.pathname;
+    if (pathname === '/api/openapi.json') {
+      sendJson(res, 200, OPENAPI, { 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' });
+      return true;
+    }
+    if (pathname === '/api/docs') {
+      redirect(res, '/api/docs/');
+      return true;
+    }
+    if (!pathname.startsWith('/api/docs/')) return false;
+    res.setHeader('Content-Security-Policy', DOCS_CSP);
+    const name = pathname.slice('/api/docs/'.length);
+    if (name === '' || name === 'index.html') {
+      sendText(res, 200, 'text/html; charset=utf-8', DOCS_HTML);
+      return true;
+    }
+    if (name === 'init.js') {
+      sendText(res, 200, 'text/javascript; charset=utf-8', DOCS_INIT_JS);
+      return true;
+    }
+    if (name === 'docs.css') {
+      sendText(res, 200, 'text/css; charset=utf-8', DOCS_CSS);
+      return true;
+    }
+    if (SWAGGER_DIR && SWAGGER_ASSETS.has(name)) {
+      if (await serveFile(req, res, path.join(SWAGGER_DIR, name), { cache: 'public, max-age=86400' })) return true;
+    }
+    throw new HttpError(404, 'not_found');
+  }
+
   function handleContent(req, res) {
     const state = content.get();
     sendJson(res, 200, { overrides: state.overrides, updatedAt: state.updatedAt }, { 'Cache-Control': 'no-cache' });
@@ -831,6 +1038,24 @@ function createApp(overrides = {}) {
       await serveFile(req, res, path.join(PUBLIC_DIR, 'admin.html'), { cache: 'no-store' });
       return;
     }
+    // Personal account pages.
+    if (pathname === '/account' || pathname === '/account.html') {
+      if (!getUser(req)) {
+        redirect(res, '/login.html');
+        return;
+      }
+      await serveFile(req, res, path.join(PUBLIC_DIR, 'account.html'), { cache: 'no-store' });
+      return;
+    }
+    if (['/login', '/login.html', '/register', '/register.html'].includes(pathname) && getUser(req)) {
+      redirect(res, '/account.html');
+      return;
+    }
+    if (pathname === '/docs' || pathname === '/swagger' || pathname === '/api-docs') {
+      redirect(res, '/api/docs/');
+      return;
+    }
+
     if (pathname === '/admin-login.html' || pathname === '/admin-login') {
       if (getSession(req)) {
         redirect(res, '/admin.html');
@@ -868,6 +1093,10 @@ function createApp(overrides = {}) {
     'PUT /api/admin/content': handleSaveContent,
     'DELETE /api/admin/content': handleRestoreContent,
     'POST /api/admin/logout': handleLogout,
+    'POST /api/auth/register': handleRegister,
+    'POST /api/auth/login': handleUserLogin,
+    'GET /api/auth/me': handleMe,
+    'POST /api/auth/logout': handleUserLogout,
     'GET /healthz': (req, res) => sendJson(res, 200, { ok: true, telegram: telegramConfigured(config), admin: adminConfigured(config) })
   };
 
@@ -885,6 +1114,10 @@ function createApp(overrides = {}) {
       const route = routes[`${req.method} ${url.pathname}`];
       if (route) {
         await route(req, res);
+        return;
+      }
+      if ((url.pathname === '/api/openapi.json' || url.pathname === '/api/docs' || url.pathname.startsWith('/api/docs/')) &&
+        await handleDocs(req, res, url)) {
         return;
       }
       if (url.pathname.startsWith('/api/')) {
@@ -923,7 +1156,7 @@ function createApp(overrides = {}) {
   sweeper.unref();
   server.on('close', () => clearInterval(sweeper));
 
-  return { server, handler, config, content, sessions };
+  return { server, handler, config, content, sessions, users };
 }
 
 // ---------------------------------------------------------------------------

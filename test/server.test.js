@@ -566,3 +566,175 @@ test('A17: no admin password or Telegram token appears in anything the server se
     await close(app.server);
   }
 });
+
+// ---------------------------------------------------------------- site users (registration)
+
+const NEW_USER = { name: 'Aktan', email: 'Aktan@Example.com', password: 'travel2026' };
+
+function userCookieFrom(res) {
+  return res.headers['set-cookie'][0].split(';')[0];
+}
+
+test('registration creates a user, signs them in and stores only a password hash', async () => {
+  const contentFile = tmpFile();
+  const { app, port } = await startApp({ contentFile });
+  try {
+    const res = await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: NEW_USER });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.authenticated, true);
+    assert.equal(res.body.user.email, 'aktan@example.com');
+    assert.equal(res.body.user.name, 'Aktan');
+    assert.equal(res.body.user.passwordHash, undefined);
+    const setCookie = res.headers['set-cookie'][0];
+    assert.match(setCookie, /^th_user=/);
+    assert.match(setCookie, /HttpOnly/);
+
+    const me = await request(port, 'GET', '/api/auth/me', { headers: { cookie: userCookieFrom(res) } });
+    assert.equal(me.status, 200);
+    assert.equal(me.body.user.email, 'aktan@example.com');
+
+    const stored = fs.readFileSync(path.join(path.dirname(contentFile), 'users.json'), 'utf8');
+    assert.ok(!stored.includes(NEW_USER.password));
+    assert.match(stored, /scrypt\$/);
+  } finally {
+    await close(app.server);
+  }
+});
+
+test('registration validates fields and rejects a taken email (case-insensitive)', async () => {
+  const { app, port } = await startApp();
+  try {
+    const bad = await request(port, 'POST', '/api/auth/register', {
+      headers: sameOrigin(port),
+      json: { name: 'A', email: 'not-an-email', password: 'short' }
+    });
+    assert.equal(bad.status, 400);
+    assert.deepEqual(Object.keys(bad.body.fields).sort(), ['email', 'name', 'password']);
+
+    const weak = await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: { ...NEW_USER, password: 'onlyletters' } });
+    assert.equal(weak.status, 400);
+    assert.equal(weak.body.fields.password, 'weak');
+
+    assert.equal((await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: NEW_USER })).status, 201);
+    const again = await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: { ...NEW_USER, email: 'aktan@example.COM' } });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error, 'email_taken');
+
+    const foreign = await request(port, 'POST', '/api/auth/register', { headers: { origin: 'https://evil.example' }, json: { ...NEW_USER, email: 'x@example.com' } });
+    assert.equal(foreign.status, 403);
+  } finally {
+    await close(app.server);
+  }
+});
+
+test('login checks the password, logout clears the cookie, account page needs a session', async () => {
+  const { app, port } = await startApp();
+  try {
+    await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: NEW_USER });
+
+    const wrong = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: { email: NEW_USER.email, password: 'wrong-pass-1' } });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.body.error, 'invalid_credentials');
+
+    const unknown = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: { email: 'nobody@example.com', password: 'travel2026' } });
+    assert.equal(unknown.status, 401);
+
+    const ok = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: { email: 'AKTAN@example.com', password: NEW_USER.password } });
+    assert.equal(ok.status, 200);
+    const cookie = userCookieFrom(ok);
+
+    const page = await request(port, 'GET', '/account.html', { headers: { cookie } });
+    assert.equal(page.status, 200);
+    const anon = await request(port, 'GET', '/account.html');
+    assert.equal(anon.status, 302);
+    assert.equal(anon.headers.location, '/login.html');
+    const loginPage = await request(port, 'GET', '/login.html', { headers: { cookie } });
+    assert.equal(loginPage.status, 302);
+    assert.equal(loginPage.headers.location, '/account.html');
+
+    const out = await request(port, 'POST', '/api/auth/logout', { headers: sameOrigin(port, { cookie }) });
+    assert.equal(out.status, 200);
+    assert.match(out.headers['set-cookie'][0], /Max-Age=0/);
+
+    const forged = await request(port, 'GET', '/api/auth/me', { headers: { cookie: cookie.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A')) } });
+    assert.equal(forged.status, 401);
+  } finally {
+    await close(app.server);
+  }
+});
+
+test('users and their sessions survive a restart when SESSION_SECRET is set', async () => {
+  const contentFile = tmpFile();
+  const sessionSecret = 'test-secret-value-123456';
+  const first = await startApp({ contentFile, sessionSecret });
+  let cookie;
+  try {
+    const res = await request(first.port, 'POST', '/api/auth/register', { headers: sameOrigin(first.port), json: NEW_USER });
+    cookie = userCookieFrom(res);
+  } finally {
+    await close(first.app.server);
+  }
+  const second = await startApp({ contentFile, sessionSecret });
+  try {
+    const me = await request(second.port, 'GET', '/api/auth/me', { headers: { cookie } });
+    assert.equal(me.status, 200);
+    const login = await request(second.port, 'POST', '/api/auth/login', { headers: sameOrigin(second.port), json: NEW_USER });
+    assert.equal(login.status, 200);
+  } finally {
+    await close(second.app.server);
+  }
+});
+
+test('user login is rate limited after repeated failures', async () => {
+  const { app, port } = await startApp({ userLoginMaxFailures: 3 });
+  try {
+    let last;
+    for (let i = 0; i < 4; i += 1) {
+      last = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: { email: 'a@example.com', password: 'nope12345' } });
+    }
+    assert.equal(last.status, 429);
+    assert.ok(Number(last.headers['retry-after']) > 0);
+  } finally {
+    await close(app.server);
+  }
+});
+
+// ---------------------------------------------------------------- Swagger / OpenAPI
+
+test('Swagger UI and the OpenAPI spec are served and describe every API route', async () => {
+  const { app, port } = await startApp();
+  try {
+    const spec = await request(port, 'GET', '/api/openapi.json');
+    assert.equal(spec.status, 200);
+    assert.equal(spec.body.openapi, '3.0.3');
+    const documented = [];
+    for (const [p, ops] of Object.entries(spec.body.paths)) {
+      for (const method of Object.keys(ops)) {
+        documented.push(`${method.toUpperCase()} ${p}`);
+        assert.ok(ops[method].summary, `${method} ${p} has a summary`);
+        assert.ok(Object.keys(ops[method].responses).length > 0, `${method} ${p} lists response codes`);
+      }
+    }
+    for (const route of ['GET /api/content', 'POST /api/contact', 'POST /api/auth/register', 'POST /api/auth/login',
+      'GET /api/auth/me', 'POST /api/auth/logout', 'POST /api/admin/login', 'GET /api/admin/session',
+      'PUT /api/admin/content', 'DELETE /api/admin/content', 'POST /api/admin/logout', 'GET /healthz']) {
+      assert.ok(documented.includes(route), `${route} is documented`);
+    }
+
+    const ui = await request(port, 'GET', '/api/docs/');
+    assert.equal(ui.status, 200);
+    assert.match(ui.headers['content-type'], /text\/html/);
+    assert.match(ui.text, /swagger-ui-bundle\.js/);
+    assert.match(ui.headers['content-security-policy'], /script-src 'self'/);
+
+    for (const asset of ['swagger-ui-bundle.js', 'swagger-ui.css', 'init.js', 'swagger-ui-standalone-preset.js']) {
+      const res = await request(port, 'GET', `/api/docs/${asset}`);
+      assert.equal(res.status, 200, asset);
+    }
+    assert.equal((await request(port, 'GET', '/api/docs/package.json')).status, 404);
+    assert.equal((await request(port, 'GET', '/api/docs')).headers.location, '/api/docs/');
+    assert.equal((await request(port, 'GET', '/docs')).headers.location, '/api/docs/');
+  } finally {
+    await close(app.server);
+  }
+});
