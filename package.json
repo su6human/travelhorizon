@@ -8,7 +8,8 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "images": "node scripts/download-images.js",
-    "test": "node --test test/server.test.js"
+    "test": "node --test test/server.test.js",
+    "swagger": "node scripts/export-openapi.js"
   },
   "engines": {
     "node": ">=20"
@@ -16,5 +17,8 @@
   "license": "UNLICENSED",
   "dependencies": {
     "swagger-ui-dist": "^5.36.0"
+  },
+  "devDependencies": {
+    "js-yaml": "^4.3.3"
   }
 }

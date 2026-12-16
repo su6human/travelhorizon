@@ -16,7 +16,7 @@ lib/openapi.js         описание API в формате OpenAPI 3 (для 
 package.json           npm start / npm test, Node >= 20
 render.yaml            Blueprint для Render (сервис + постоянный диск)
 .env.example           список переменных окружения
-test/server.test.js    35 автотестов (node:test)
+test/server.test.js    36 автотестов (node:test)
 scripts/download-images.js  скачивает фото в public/images/ (npm run images)
 data/                  сюда сохраняется content.json, если CONTENT_FILE не задан
 public/
@@ -119,6 +119,8 @@ Email: aigerim@example.com
 
 - **Swagger UI:** `https://ваш-сайт.onrender.com/api/docs/` (короткие адреса `/docs` и `/swagger` ведут туда же).
 - **OpenAPI JSON:** `/api/openapi.json` — можно импортировать в Postman.
+- **Файлы спецификации в репозитории:** [`swagger.yaml`](swagger.yaml) и [`swagger.json`](swagger.json) (OpenAPI 3.0). Их можно открыть в [Swagger Editor](https://editor.swagger.io) (File → Import file) или в Postman.
+  Источник — `lib/openapi.js`; после изменения API выполните `npm run swagger`, тест проверяет, что файлы не устарели.
 - Описаны все эндпоинты: назначение, тело запроса с примерами, все коды ответов и формат ошибок.
 - Кнопка **Try it out** включена сразу. Документация открыта на том же домене, поэтому cookie сессии отправляются сами:
   1. `POST /api/auth/register` → `GET /api/auth/me` вернёт вошедшего пользователя.

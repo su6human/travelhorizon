@@ -892,3 +892,11 @@ test('Google callback rejects a wrong state, a bad code, a cancel and an unverif
     await close(google.server);
   }
 });
+
+test('swagger.yaml and swagger.json in the repository match lib/openapi.js', () => {
+  const { render } = require('../scripts/export-openapi.js');
+  const out = render();
+  const root = path.join(__dirname, '..');
+  assert.equal(fs.readFileSync(path.join(root, 'swagger.json'), 'utf8'), out.json, 'run "npm run swagger" to update swagger.json');
+  assert.equal(fs.readFileSync(path.join(root, 'swagger.yaml'), 'utf8'), out.yaml, 'run "npm run swagger" to update swagger.yaml');
+});
