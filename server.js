@@ -94,6 +94,14 @@ function loadConfig(env = process.env) {
     userSessionTtlMs: USER_SESSION_TTL_MS,
     registerMax: Number.parseInt(env.REGISTER_RATE_LIMIT, 10) || 10,
     userLoginMaxFailures: Number.parseInt(env.USER_LOGIN_MAX_FAILURES, 10) || 10,
+    // Sign in with Google (OAuth 2.0). Both values come from Google Cloud Console → Credentials.
+    googleClientId: (env.GOOGLE_CLIENT_ID || '').trim(),
+    googleClientSecret: (env.GOOGLE_CLIENT_SECRET || '').trim(),
+    // Public address of the site, e.g. https://travelhorizon-1-nc9v.onrender.com (Render sets RENDER_EXTERNAL_URL itself).
+    publicUrl: (env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, ''),
+    googleAuthUrl: env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth',
+    googleTokenUrl: env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token',
+    googleUserinfoUrl: env.GOOGLE_USERINFO_URL || 'https://openidconnect.googleapis.com/v1/userinfo',
     trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY !== 'false' : true,
     sessionTtlMs: SESSION_TTL_MS,
     loginMaxFailures: Number.parseInt(env.LOGIN_MAX_FAILURES, 10) || 5,
@@ -105,6 +113,10 @@ function loadConfig(env = process.env) {
 
 function adminConfigured(config) {
   return config.adminUsername.length > 0 && config.adminPassword.length >= 12;
+}
+
+function googleConfigured(config) {
+  return config.googleClientId.length > 0 && config.googleClientSecret.length > 0;
 }
 
 function telegramConfigured(config) {
@@ -897,6 +909,109 @@ function createApp(overrides = {}) {
     sendJson(res, 200, { signedOut: true }, { 'Set-Cookie': userCookie('', 0) });
   }
 
+  // --- Sign in with Google (OAuth 2.0 authorization code flow) --------------
+
+  const googleStateCookie = config.production ? '__Host-th_gstate' : 'th_gstate';
+
+  function googleRedirectUri(req) {
+    if (config.publicUrl) return `${config.publicUrl}/api/auth/google/callback`;
+    const forwarded = config.trustProxy ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() : '';
+    const proto = forwarded || (config.production ? 'https' : 'http');
+    return `${proto}://${req.headers.host}/api/auth/google/callback`;
+  }
+
+  function stateCookie(value, maxAgeSeconds) {
+    const parts = [`${googleStateCookie}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSeconds}`];
+    if (config.production) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  function handleAuthProviders(req, res) {
+    sendJson(res, 200, { password: true, google: googleConfigured(config) });
+  }
+
+  function handleGoogleStart(req, res, url) {
+    if (!googleConfigured(config)) {
+      redirect(res, '/login.html?error=google_unavailable');
+      return;
+    }
+    const state = crypto.randomBytes(24).toString('base64url');
+    const params = new URLSearchParams({
+      client_id: config.googleClientId,
+      redirect_uri: googleRedirectUri(req),
+      response_type: 'code',
+      scope: 'openid email profile',
+      state,
+      prompt: 'select_account'
+    });
+    const lang = url.searchParams.get('lang');
+    if (lang && DATA.languages.includes(lang)) params.set('hl', lang);
+    redirect(res, `${config.googleAuthUrl}?${params}`, 302, { 'Set-Cookie': stateCookie(state, 600) });
+  }
+
+  async function googleProfile(req, code) {
+    const tokenRes = await fetch(config.googleTokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({
+        code,
+        client_id: config.googleClientId,
+        client_secret: config.googleClientSecret,
+        redirect_uri: googleRedirectUri(req),
+        grant_type: 'authorization_code'
+      }),
+      signal: AbortSignal.timeout(10000)
+    });
+    const tokens = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokens.access_token) {
+      throw new Error(`token exchange failed: ${tokens.error || tokenRes.status}`);
+    }
+    const infoRes = await fetch(config.googleUserinfoUrl, {
+      headers: { authorization: `Bearer ${tokens.access_token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(10000)
+    });
+    const info = await infoRes.json().catch(() => ({}));
+    if (!infoRes.ok || !info.sub || !info.email) throw new Error(`userinfo failed: ${infoRes.status}`);
+    return info;
+  }
+
+  async function handleGoogleCallback(req, res, url) {
+    const clearState = stateCookie('', 0);
+    const fail = (reason) => redirect(res, `/login.html?error=${reason}`, 302, { 'Set-Cookie': clearState });
+    if (!googleConfigured(config)) return fail('google_unavailable');
+    if (url.searchParams.get('error')) return fail('google_cancelled');
+
+    const state = url.searchParams.get('state') || '';
+    const expected = parseCookies(req.headers.cookie)[googleStateCookie] || '';
+    const code = url.searchParams.get('code') || '';
+    if (!code || !state || !expected || !safeEqual(state, expected)) return fail('google_failed');
+
+    let info;
+    try {
+      info = await googleProfile(req, code);
+    } catch (error) {
+      logger.error(`[google] ${error.message}`);
+      return fail('google_failed');
+    }
+    if (info.email_verified === false) return fail('google_unverified');
+
+    const name = typeof info.name === 'string' ? stripControl(info.name).trim() : '';
+    const { user, created } = await users.upsertGoogle({
+      googleId: String(info.sub),
+      email: String(info.email),
+      name,
+      picture: typeof info.picture === 'string' ? info.picture : null
+    });
+    if (created) logger.info(`[users] New account registered with Google (${users.count()} in total)`);
+    const { token } = signer.issue(user.id, config.userSessionTtlMs);
+    res.writeHead(302, {
+      Location: '/account.html',
+      'Set-Cookie': [userCookie(token, Math.floor(config.userSessionTtlMs / 1000)), clearState],
+      'Cache-Control': 'no-store'
+    });
+    res.end();
+  }
+
   // --- API documentation (Swagger UI) ---------------------------------------
 
   function sendText(res, status, type, text, extraHeaders = {}) {
@@ -1097,7 +1212,10 @@ function createApp(overrides = {}) {
     'POST /api/auth/login': handleUserLogin,
     'GET /api/auth/me': handleMe,
     'POST /api/auth/logout': handleUserLogout,
-    'GET /healthz': (req, res) => sendJson(res, 200, { ok: true, telegram: telegramConfigured(config), admin: adminConfigured(config) })
+    'GET /api/auth/providers': handleAuthProviders,
+    'GET /api/auth/google': handleGoogleStart,
+    'GET /api/auth/google/callback': handleGoogleCallback,
+    'GET /healthz': (req, res) => sendJson(res, 200, { ok: true, telegram: telegramConfigured(config), admin: adminConfigured(config), google: googleConfigured(config) })
   };
 
   async function handler(req, res) {
@@ -1113,7 +1231,7 @@ function createApp(overrides = {}) {
     try {
       const route = routes[`${req.method} ${url.pathname}`];
       if (route) {
-        await route(req, res);
+        await route(req, res, url);
         return;
       }
       if ((url.pathname === '/api/openapi.json' || url.pathname === '/api/docs' || url.pathname.startsWith('/api/docs/')) &&

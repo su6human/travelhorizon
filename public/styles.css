@@ -1439,3 +1439,18 @@ img.is-broken { color: transparent; font-size: 0; }
   .site-nav__list { gap: 1rem; }
   .site-nav__list a { font-size: 0.875rem; }
 }
+
+/* Sign in with Google */
+.auth-google { margin: 1.75rem 0 0; }
+.button--google {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.75rem;
+  background: #fff; color: #1f1f1f; border: 1px solid #747775;
+}
+.button--google:hover, .button--google:focus-visible { background: #f2f2f2; color: #1f1f1f; border-color: #747775; }
+.button--google__logo { flex: none; }
+.auth-divider {
+  display: flex; align-items: center; gap: 1rem; margin: 1.5rem 0 0.5rem;
+  color: var(--ink-soft); font-size: 0.875rem; text-transform: lowercase;
+}
+.auth-divider::before, .auth-divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.auth-page [data-google-status] { margin: 1rem 0 0; }

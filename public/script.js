@@ -660,6 +660,40 @@
     };
     render();
     state.hooks.push(render);
+    var method = $('[data-account-method]', box);
+    if (method) {
+      var providers = user.providers || [];
+      var key = providers.indexOf('google') !== -1
+        ? (providers.indexOf('password') !== -1 ? 'auth.method.both' : 'auth.method.google')
+        : 'auth.method.password';
+      method.setAttribute('data-i18n', key);
+      method.textContent = t(key);
+    }
+  }
+
+  var GOOGLE_ERRORS = ['google_failed', 'google_cancelled', 'google_unavailable', 'google_unverified'];
+
+  function initGoogleSignIn() {
+    var blocks = all('[data-google-block]');
+    var status = $('[data-google-status]');
+    if (status) {
+      var code = new URLSearchParams(window.location.search).get('error');
+      if (code && GOOGLE_ERRORS.indexOf(code) !== -1) setStatus(status, 'error', 'auth.google.error.' + code);
+    }
+    if (!blocks.length) return;
+    fetch('/api/auth/providers', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!data || !data.google) return;
+        blocks.forEach(function (block) {
+          block.hidden = false;
+          var link = $('[data-google-link]', block);
+          var setHref = function () { link.setAttribute('href', '/api/auth/google?lang=' + encodeURIComponent(state.lang)); };
+          setHref();
+          state.hooks.push(setHref);
+        });
+      })
+      .catch(function () { /* the password form still works */ });
   }
 
   function initAccount() {
@@ -1248,6 +1282,7 @@
     initContact();
     initLogin();
     initAuthForms();
+    initGoogleSignIn();
     initAccount();
     initEditor();
     initReveal();

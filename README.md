@@ -16,7 +16,7 @@ lib/openapi.js         описание API в формате OpenAPI 3 (для 
 package.json           npm start / npm test, Node >= 20
 render.yaml            Blueprint для Render (сервис + постоянный диск)
 .env.example           список переменных окружения
-test/server.test.js    31 автотест (node:test)
+test/server.test.js    35 автотестов (node:test)
 scripts/download-images.js  скачивает фото в public/images/ (npm run images)
 data/                  сюда сохраняется content.json, если CONTENT_FILE не задан
 public/
@@ -148,6 +148,15 @@ Email: aigerim@example.com
 - Защита: проверка Origin на всех POST, лимит 10 регистраций и 10 неверных входов за 15 минут с одного IP, одинаковое время ответа для существующего и несуществующего email.
 - На странице «Контакты» имя и email вошедшего пользователя подставляются в форму автоматически.
 - Добавьте в Render → Environment переменную `SESSION_SECRET` (любая случайная строка от 16 символов). Без постоянного диска зарегистрированные пользователи пропадают после перезапуска.
+
+## Вход через Google
+
+На страницах регистрации и входа есть кнопка «Войти через Google» (OAuth 2.0). Она появляется, только когда заданы `GOOGLE_CLIENT_ID` и `GOOGLE_CLIENT_SECRET`.
+
+- Новый пользователь Google получает аккаунт без пароля. Если аккаунт с таким email уже есть, Google к нему привязывается, а пароль продолжает работать.
+- Защита: одноразовый `state` в HttpOnly-cookie сверяется при возврате, принимаются только подтверждённые email.
+- Настройка: Google Cloud Console → APIs & Services → OAuth consent screen (External) → Credentials → Create OAuth client ID → Web application.
+  Authorized redirect URI: `https://travelhorizon-1-nc9v.onrender.com/api/auth/google/callback`. Client ID и Client secret добавьте в Render → Environment.
 
 ## Редактор сайта
 

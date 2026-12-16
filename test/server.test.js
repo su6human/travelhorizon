@@ -716,7 +716,7 @@ test('Swagger UI and the OpenAPI spec are served and describe every API route', 
       }
     }
     for (const route of ['GET /api/content', 'POST /api/contact', 'POST /api/auth/register', 'POST /api/auth/login',
-      'GET /api/auth/me', 'POST /api/auth/logout', 'POST /api/admin/login', 'GET /api/admin/session',
+      'GET /api/auth/me', 'POST /api/auth/logout', 'GET /api/auth/providers', 'GET /api/auth/google', 'GET /api/auth/google/callback', 'POST /api/admin/login', 'GET /api/admin/session',
       'PUT /api/admin/content', 'DELETE /api/admin/content', 'POST /api/admin/logout', 'GET /healthz']) {
       assert.ok(documented.includes(route), `${route} is documented`);
     }
@@ -736,5 +736,159 @@ test('Swagger UI and the OpenAPI spec are served and describe every API route', 
     assert.equal((await request(port, 'GET', '/docs')).headers.location, '/api/docs/');
   } finally {
     await close(app.server);
+  }
+});
+
+// ---------------------------------------------------------------- Sign in with Google (fake Google server)
+
+async function startFakeGoogle(profile) {
+  const seen = { tokenBodies: [] };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/token' && req.method === 'POST') {
+        const params = new URLSearchParams(body);
+        seen.tokenBodies.push(Object.fromEntries(params));
+        if (params.get('code') !== 'good-code') {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
+          return;
+        }
+        res.end(JSON.stringify({ access_token: 'fake-access', token_type: 'Bearer' }));
+        return;
+      }
+      if (req.url === '/userinfo') {
+        if (req.headers.authorization !== 'Bearer fake-access') {
+          res.statusCode = 401;
+          res.end('{}');
+          return;
+        }
+        res.end(JSON.stringify(profile));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  const port = await listen(server);
+  return {
+    server,
+    seen,
+    options: {
+      googleClientId: 'client-123.apps.googleusercontent.com',
+      googleClientSecret: 'secret-xyz',
+      googleAuthUrl: `http://127.0.0.1:${port}/auth`,
+      googleTokenUrl: `http://127.0.0.1:${port}/token`,
+      googleUserinfoUrl: `http://127.0.0.1:${port}/userinfo`,
+      publicUrl: ''
+    }
+  };
+}
+
+const GOOGLE_PROFILE = { sub: '1122334455', email: 'aktan.k@gmail.com', email_verified: true, name: 'Aktan Kadyrkulov', picture: 'https://lh3.googleusercontent.com/a/x' };
+
+async function googleRoundTrip(port, code = 'good-code') {
+  const start = await request(port, 'GET', '/api/auth/google?lang=ru');
+  assert.equal(start.status, 302);
+  const location = new URL(start.headers.location);
+  const state = location.searchParams.get('state');
+  const stateCookie = start.headers['set-cookie'][0].split(';')[0];
+  const callback = await request(port, 'GET', `/api/auth/google/callback?code=${code}&state=${state}`, { headers: { cookie: stateCookie } });
+  return { start, location, state, stateCookie, callback };
+}
+
+test('Google sign-in is hidden when not configured', async () => {
+  const { app, port } = await startApp({ googleClientId: '', googleClientSecret: '' });
+  try {
+    const providers = await request(port, 'GET', '/api/auth/providers');
+    assert.deepEqual(providers.body, { password: true, google: false });
+    const start = await request(port, 'GET', '/api/auth/google');
+    assert.equal(start.status, 302);
+    assert.equal(start.headers.location, '/login.html?error=google_unavailable');
+  } finally {
+    await close(app.server);
+  }
+});
+
+test('Google sign-in creates an account and signs the user in', async () => {
+  const google = await startFakeGoogle(GOOGLE_PROFILE);
+  const { app, port } = await startApp(google.options);
+  try {
+    assert.equal((await request(port, 'GET', '/api/auth/providers')).body.google, true);
+    const { location, callback } = await googleRoundTrip(port);
+    assert.equal(location.pathname, '/auth');
+    assert.equal(location.searchParams.get('client_id'), google.options.googleClientId);
+    assert.equal(location.searchParams.get('scope'), 'openid email profile');
+    assert.equal(location.searchParams.get('redirect_uri'), `http://127.0.0.1:${port}/api/auth/google/callback`);
+    assert.equal(location.searchParams.get('hl'), 'ru');
+
+    assert.equal(callback.status, 302);
+    assert.equal(callback.headers.location, '/account.html');
+    const cookies = callback.headers['set-cookie'];
+    const userCookie = cookies.find((c) => c.startsWith('th_user=')).split(';')[0];
+    assert.ok(cookies.some((c) => c.startsWith('th_gstate=;') && /Max-Age=0/.test(c)));
+    assert.equal(google.seen.tokenBodies[0].client_secret, 'secret-xyz');
+    assert.equal(google.seen.tokenBodies[0].grant_type, 'authorization_code');
+
+    const me = await request(port, 'GET', '/api/auth/me', { headers: { cookie: userCookie } });
+    assert.equal(me.status, 200);
+    assert.equal(me.body.user.email, 'aktan.k@gmail.com');
+    assert.equal(me.body.user.name, 'Aktan Kadyrkulov');
+    assert.deepEqual(me.body.user.providers, ['google']);
+
+    // Signing in again finds the same account instead of creating a new one.
+    await googleRoundTrip(port);
+    assert.equal(app.users.count(), 1);
+
+    // A Google-only account has no password to sign in with.
+    const pw = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: { email: 'aktan.k@gmail.com', password: 'anything123' } });
+    assert.equal(pw.status, 401);
+  } finally {
+    await close(app.server);
+    await close(google.server);
+  }
+});
+
+test('Google sign-in links to an existing account with the same email', async () => {
+  const google = await startFakeGoogle({ ...GOOGLE_PROFILE, email: 'AKTAN@example.com' });
+  const { app, port } = await startApp(google.options);
+  try {
+    await request(port, 'POST', '/api/auth/register', { headers: sameOrigin(port), json: NEW_USER });
+    const { callback } = await googleRoundTrip(port);
+    assert.equal(callback.headers.location, '/account.html');
+    assert.equal(app.users.count(), 1);
+    const userCookie = callback.headers['set-cookie'].find((c) => c.startsWith('th_user=')).split(';')[0];
+    const me = await request(port, 'GET', '/api/auth/me', { headers: { cookie: userCookie } });
+    assert.deepEqual(me.body.user.providers, ['password', 'google']);
+    // The password still works too.
+    const pw = await request(port, 'POST', '/api/auth/login', { headers: sameOrigin(port), json: NEW_USER });
+    assert.equal(pw.status, 200);
+  } finally {
+    await close(app.server);
+    await close(google.server);
+  }
+});
+
+test('Google callback rejects a wrong state, a bad code, a cancel and an unverified email', async () => {
+  const google = await startFakeGoogle({ ...GOOGLE_PROFILE, email_verified: false });
+  const { app, port } = await startApp(google.options);
+  try {
+    const { state, stateCookie } = await googleRoundTrip(port);
+    const wrongState = await request(port, 'GET', '/api/auth/google/callback?code=good-code&state=forged', { headers: { cookie: stateCookie } });
+    assert.equal(wrongState.headers.location, '/login.html?error=google_failed');
+    const noCookie = await request(port, 'GET', `/api/auth/google/callback?code=good-code&state=${state}`);
+    assert.equal(noCookie.headers.location, '/login.html?error=google_failed');
+    const badCode = await request(port, 'GET', `/api/auth/google/callback?code=bad&state=${state}`, { headers: { cookie: stateCookie } });
+    assert.equal(badCode.headers.location, '/login.html?error=google_failed');
+    const cancelled = await request(port, 'GET', '/api/auth/google/callback?error=access_denied', { headers: { cookie: stateCookie } });
+    assert.equal(cancelled.headers.location, '/login.html?error=google_cancelled');
+    const unverified = await request(port, 'GET', `/api/auth/google/callback?code=good-code&state=${state}`, { headers: { cookie: stateCookie } });
+    assert.equal(unverified.headers.location, '/login.html?error=google_unverified');
+    assert.equal(app.users.count(), 0);
+  } finally {
+    await close(app.server);
+    await close(google.server);
   }
 });
